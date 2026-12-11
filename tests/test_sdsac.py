@@ -302,6 +302,7 @@ def test_cuda_save_and_cpu_cuda_reload_roundtrip() -> None:
         train_freq=2,
         gradient_steps=2,
         policy_kwargs={"net_arch": [32, 32]},
+        replay_buffer_kwargs={"store_on_device": True},
         device="cuda:0",
         seed=5,
     )
@@ -311,12 +312,15 @@ def test_cuda_save_and_cpu_cuda_reload_roundtrip() -> None:
     with tempfile.TemporaryDirectory() as tmp_dir:
         ckpt = Path(tmp_dir) / "sdsac_test.zip"
         model.save(ckpt)
-        cpu_act, _ = SDSAC.load(ckpt, device="cpu").predict(
-            sample_obs, deterministic=True
-        )
-        cuda_act, _ = SDSAC.load(ckpt, device="cuda:0").predict(
-            sample_obs, deterministic=True
-        )
+        cpu_loaded = SDSAC.load(ckpt, device="cpu")
+        cuda_infer = SDSAC.load(ckpt, device="cuda:0")
+        cuda_train = SDSAC.load(ckpt, env=venv, device="cuda:0")
+        cpu_act, _ = cpu_loaded.predict(sample_obs, deterministic=True)
+        cuda_act, _ = cuda_infer.predict(sample_obs, deterministic=True)
     venv.close()
     assert np.array_equal(expected_act, cpu_act)
     assert np.array_equal(expected_act, cuda_act)
+    assert (
+        getattr(cuda_infer.replay_buffer, "store_on_device", None),
+        getattr(cuda_train.replay_buffer, "store_on_device", None),
+    ) == (False, True)

@@ -32,6 +32,7 @@ from sb3_soft.sdsac.policies import (
     MultiInputPolicy,
     SDSACPolicy,
 )
+from sb3_soft.sdsac.storage import effective_replay_buffer_kwargs
 from sb3_soft.sdsac.updates import (
     TrainMetrics,
     compute_action_gather_index,
@@ -128,17 +129,18 @@ class SDSAC(OffPolicyAlgorithm):
                 if isinstance(self.observation_space, spaces.Dict)
                 else SDSACReplayBuffer
             )
-        if (
-            self._vec_normalize_env is not None
-            and self.replay_buffer_class
-            in (SDSACReplayBuffer, SDSACDictReplayBuffer)
-            and "store_on_device" not in self.replay_buffer_kwargs
-        ):
-            self.replay_buffer_kwargs = {
-                **self.replay_buffer_kwargs,
-                "store_on_device": False,
-            }
-        super()._setup_model()
+        orig_rb_kw = self.replay_buffer_kwargs
+        self.replay_buffer_kwargs = effective_replay_buffer_kwargs(
+            orig_rb_kw,
+            has_env=self.env is not None,
+            has_vec_normalize=self._vec_normalize_env is not None,
+            is_sdsac_buffer=self.replay_buffer_class
+            in (SDSACReplayBuffer, SDSACDictReplayBuffer),
+        )
+        try:
+            super()._setup_model()
+        finally:
+            self.replay_buffer_kwargs = orig_rb_kw
         self._create_aliases()
         self.batch_norm_stats = get_parameters_by_name(
             self.critic, ["running_"]

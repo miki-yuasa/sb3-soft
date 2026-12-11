@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, Literal, NamedTuple
 
 from gymnasium import spaces
@@ -61,6 +61,24 @@ def resolve_gpu_storage(
     scalar_bytes = 4 * 4
     estimated = buffer_size * n_envs * (obs_bytes + action_bytes + scalar_bytes)
     return estimated <= max_gpu_bytes
+
+
+def effective_replay_buffer_kwargs(
+    replay_buffer_kwargs: Mapping[str, Any],
+    *,
+    has_env: bool,
+    has_vec_normalize: bool,
+    is_sdsac_buffer: bool,
+) -> dict[str, Any]:
+    """Disables GPU replay storage for inference-only or VecNormalize setups."""
+    kwarg_by_name = dict(replay_buffer_kwargs)
+    if not is_sdsac_buffer:
+        return kwarg_by_name
+    if not has_env or (
+        has_vec_normalize and "store_on_device" not in kwarg_by_name
+    ):
+        kwarg_by_name["store_on_device"] = False
+    return kwarg_by_name
 
 
 def sample_gpu_indices(
