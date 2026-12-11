@@ -1,73 +1,41 @@
-"""Custom replay buffer for SD-SAC.
+"""Custom replay buffers for SD-SAC with optional GPU-resident storage."""
 
-Extends the standard SB3 :class:`ReplayBuffer` with per-transition storage
-of the policy entropy at collection time (``H_πold``).  This is required by
-the entropy-penalty term in the SD-SAC actor loss.
-"""
+from __future__ import annotations
 
-from typing import Any, NamedTuple, Optional, Union
+from collections.abc import Sequence
+from typing import Any, Literal, cast
 
-import numpy as np
-import torch as th
 from gymnasium import spaces
-from stable_baselines3.common.buffers import DictReplayBuffer, ReplayBuffer
+import numpy as np
+from stable_baselines3.common.buffers import ReplayBuffer
 from stable_baselines3.common.vec_env import VecNormalize
+import torch as th
 
+from sb3_soft.sdsac.dict_buffer import SDSACDictReplayBuffer
+from sb3_soft.sdsac.storage import (
+    DEFAULT_MAX_GPU_BYTES,
+    GpuScalarStorage,
+    SDSACReplayBufferSamples,
+    advance_ring,
+    numpy_dtype_to_torch,
+    resolve_gpu_storage,
+    sample_gpu_indices,
+    stage_entropy,
+)
 
-class SDSACReplayBufferSamples(NamedTuple):
-    """Replay-buffer samples with an extra ``old_entropies`` field.
-
-    Attributes
-    ----------
-    observations : th.Tensor | dict[str, th.Tensor]
-        Batch of observations.
-    actions : th.Tensor
-        Batch of actions.
-    next_observations : th.Tensor | dict[str, th.Tensor]
-        Batch of next observations.
-    dones : th.Tensor
-        Batch of done flags.
-    rewards : th.Tensor
-        Batch of rewards.
-    old_entropies : th.Tensor
-        Policy entropy at the time the transition was collected,
-        shape ``(batch, 1)``.
-    discounts : th.Tensor | None
-        Per-sample discount factors (used by n-step buffers).
-    """
-
-    observations: Union[th.Tensor, dict[str, th.Tensor]]
-    actions: th.Tensor
-    next_observations: Union[th.Tensor, dict[str, th.Tensor]]
-    dones: th.Tensor
-    rewards: th.Tensor
-    old_entropies: th.Tensor
-    discounts: Optional[th.Tensor] = None
+__all__ = [
+    "SDSACDictReplayBuffer",
+    "SDSACReplayBuffer",
+    "SDSACReplayBufferSamples",
+]
 
 
 class SDSACReplayBuffer(ReplayBuffer):
-    """Replay buffer that additionally stores per-transition policy entropy.
+    """Replay buffer storing per-transition collection policy entropy.
 
-    The entropy is set via :meth:`set_entropy` *before* each :meth:`add`
-    call.  During sampling, the stored entropy is returned alongside the
-    standard replay-buffer fields.
-
-    Parameters
-    ----------
-    buffer_size : int
-        Maximum number of transitions to store.
-    observation_space : spaces.Space
-        Observation space.
-    action_space : spaces.Space
-        Action space.
-    device : Union[th.device, str], default="auto"
-        Device for returned tensors.
-    n_envs : int, default=1
-        Number of parallel environments.
-    optimize_memory_usage : bool, default=False
-        Memory-efficient variant (see SB3 docs).
-    handle_timeout_termination : bool, default=True
-        Whether to handle ``TimeLimit.truncated`` in ``infos``.
+    Attributes:
+        old_entropies: CPU entropy buffer when ``store_on_device`` is False.
+        store_on_device: Whether transition tensors reside on the GPU device.
     """
 
     old_entropies: np.ndarray
@@ -75,12 +43,14 @@ class SDSACReplayBuffer(ReplayBuffer):
     def __init__(
         self,
         buffer_size: int,
-        observation_space: spaces.Space,
-        action_space: spaces.Space,
-        device: Union[th.device, str] = "auto",
+        observation_space: spaces.Space[Any],
+        action_space: spaces.Space[Any],
+        device: th.device | str = "auto",
         n_envs: int = 1,
         optimize_memory_usage: bool = False,
         handle_timeout_termination: bool = True,
+        store_on_device: bool | Literal["auto"] = "auto",
+        max_gpu_bytes: int = DEFAULT_MAX_GPU_BYTES,
     ) -> None:
         super().__init__(
             buffer_size,
@@ -91,21 +61,53 @@ class SDSACReplayBuffer(ReplayBuffer):
             optimize_memory_usage=optimize_memory_usage,
             handle_timeout_termination=handle_timeout_termination,
         )
-        # Allocate storage for per-transition entropy.
-        # Shape mirrors self.rewards: (effective_buffer_size, n_envs).
-        self.old_entropies = np.zeros((self.buffer_size, self.n_envs), dtype=np.float32)
-        self._pending_entropy: Optional[np.ndarray] = None
+        self.store_on_device = resolve_gpu_storage(
+            store_on_device,
+            self.device,
+            self.buffer_size,
+            self.n_envs,
+            self.observation_space,
+            self.action_dim,
+            self.actions.dtype,
+            self.optimize_memory_usage,
+            max_gpu_bytes,
+        )
+        self._pending_entropy: np.ndarray | th.Tensor | None = None
+        self._gpu_obs: th.Tensor | None = None
+        self._gpu_next_obs: th.Tensor | None = None
+        self._gpu_scalars: GpuScalarStorage | None = None
 
-    def set_entropy(self, entropy: np.ndarray) -> None:
-        """Stage entropy values to be written on the next :meth:`add` call.
+        if self.store_on_device:
+            obs_dtype = numpy_dtype_to_torch(self.observations.dtype)
+            shape = (self.buffer_size, self.n_envs, *self.obs_shape)
+            self._gpu_obs = th.zeros(shape, dtype=obs_dtype, device=self.device)
+            if not self.optimize_memory_usage:
+                self._gpu_next_obs = th.zeros(
+                    shape, dtype=obs_dtype, device=self.device
+                )
+            self._gpu_scalars = GpuScalarStorage(
+                self.buffer_size,
+                self.n_envs,
+                self.action_dim,
+                self.actions.dtype,
+                self.device,
+            )
+            # Release duplicate large CPU arrays when storing on GPU.
+            self.observations = np.empty((0,), dtype=self.observations.dtype)
+            if not self.optimize_memory_usage:
+                self.next_observations = np.empty(
+                    (0,), dtype=self.next_observations.dtype
+                )
+            self.old_entropies = np.empty((0, 0), dtype=np.float32)
+        else:
+            self.old_entropies = np.zeros(
+                (self.buffer_size, self.n_envs), dtype=np.float32
+            )
 
-        Parameters
-        ----------
-        entropy : np.ndarray
-            Entropy for each environment, shape ``(n_envs,)`` or ``(n_envs, 1)``.
-        """
-        self._pending_entropy = np.asarray(entropy, dtype=np.float32).reshape(
-            self.n_envs
+    def set_entropy(self, entropy: np.ndarray | th.Tensor) -> None:
+        """Stages entropy values to be written on the next ``add`` call."""
+        self._pending_entropy = stage_entropy(
+            entropy, self.store_on_device, self.n_envs, self.device
         )
 
     def add(
@@ -115,161 +117,143 @@ class SDSACReplayBuffer(ReplayBuffer):
         action: np.ndarray,
         reward: np.ndarray,
         done: np.ndarray,
-        infos: list[dict[str, Any]],
+        infos: Sequence[dict[str, Any]],
     ) -> None:
-        """Store a transition, including any staged entropy."""
-        if self._pending_entropy is not None:
-            self.old_entropies[self.pos] = self._pending_entropy
+        """Stores a transition along with any staged collection entropy."""
+        if not self.store_on_device:
+            self.old_entropies[self.pos] = (
+                self._pending_entropy
+                if self._pending_entropy is not None
+                else 0.0
+            )
             self._pending_entropy = None
-        else:
-            # Fallback: store zero (e.g. during warmup if entropy isn't set).
-            self.old_entropies[self.pos] = 0.0
+            super().add(obs, next_obs, action, reward, done, list(infos))
+            return
 
-        super().add(obs, next_obs, action, reward, done, infos)
-
-    def _get_samples(  # type: ignore[override]
-        self,
-        batch_inds: np.ndarray,
-        env: Optional[VecNormalize] = None,
-    ) -> SDSACReplayBufferSamples:
-        """Return a batch of transitions including old entropies."""
-        # Randomly select one env per sample (matches parent behaviour).
-        env_indices = np.random.randint(0, high=self.n_envs, size=(len(batch_inds),))
-
+        if self._gpu_obs is None or self._gpu_scalars is None:
+            raise RuntimeError("GPU replay storage is not initialized.")
+        if isinstance(self.observation_space, spaces.Discrete):
+            obs = obs.reshape((self.n_envs, *self.obs_shape))
+            next_obs = next_obs.reshape((self.n_envs, *self.obs_shape))
+        self._gpu_obs[self.pos] = th.as_tensor(
+            obs, dtype=self._gpu_obs.dtype, device=self.device
+        )
         if self.optimize_memory_usage:
-            next_obs = self._normalize_obs(
-                self.observations[(batch_inds + 1) % self.buffer_size, env_indices, :],
-                env,
+            next_pos = (self.pos + 1) % self.buffer_size
+            self._gpu_obs[next_pos] = th.as_tensor(
+                next_obs, dtype=self._gpu_obs.dtype, device=self.device
             )
+        elif self._gpu_next_obs is not None:
+            self._gpu_next_obs[self.pos] = th.as_tensor(
+                next_obs, dtype=self._gpu_next_obs.dtype, device=self.device
+            )
+        self._gpu_scalars.write(
+            self.pos,
+            action,
+            reward,
+            done,
+            infos,
+            self.handle_timeout_termination,
+            self._pending_entropy,
+        )
+        self._pending_entropy = None
+        self.pos, self.full = advance_ring(
+            self.pos, self.buffer_size, self.full
+        )
+
+    def sample(  # ty: ignore[incompatible-method-override]
+        self,
+        batch_size: int,
+        env: VecNormalize | None = None,
+    ) -> SDSACReplayBufferSamples:
+        """Samples a transition batch directly on GPU when enabled."""
+        if not self.store_on_device:
+            return cast(
+                SDSACReplayBufferSamples, super().sample(batch_size, env=env)
+            )
+        batch_inds, env_inds = sample_gpu_indices(
+            self.buffer_size,
+            self.pos,
+            self.full,
+            self.optimize_memory_usage,
+            batch_size,
+            self.n_envs,
+            self.device,
+        )
+        return self._get_gpu_samples(batch_inds, env_inds, env=env)
+
+    def _get_gpu_samples(
+        self,
+        batch_inds: th.Tensor,
+        env_inds: th.Tensor,
+        env: VecNormalize | None = None,
+    ) -> SDSACReplayBufferSamples:
+        """Gathers a GPU-resident batch without CPU round-trips."""
+        if self._gpu_obs is None or self._gpu_scalars is None:
+            raise RuntimeError("GPU replay storage is not initialized.")
+        observations = self._gpu_obs[batch_inds, env_inds]
+        if self.optimize_memory_usage:
+            next_obs = self._gpu_obs[
+                (batch_inds + 1) % self.buffer_size, env_inds
+            ]
+        elif self._gpu_next_obs is not None:
+            next_obs = self._gpu_next_obs[batch_inds, env_inds]
         else:
-            next_obs = self._normalize_obs(
-                self.next_observations[batch_inds, env_indices, :], env
-            )
-        assert not isinstance(next_obs, dict)
-
-        observations_np = self._normalize_obs(
-            self.observations[batch_inds, env_indices, :], env
+            raise RuntimeError("GPU next-observation storage is missing.")
+        actions, rewards, dones, old_entropies = self._gpu_scalars.gather(
+            batch_inds, env_inds
         )
-        assert not isinstance(observations_np, dict)
-
-        observations = self.to_torch(observations_np)
-        actions = self.to_torch(self.actions[batch_inds, env_indices, :])
-        next_observations = self.to_torch(next_obs)
-        dones = self.to_torch(
-            self.dones[batch_inds, env_indices]
-            * (1 - self.timeouts[batch_inds, env_indices])
-        ).reshape(-1, 1)
-        rewards = self.to_torch(
-            self._normalize_reward(
-                self.rewards[batch_inds, env_indices].reshape(-1, 1), env
-            )
-        )
-        old_entropies = self.to_torch(
-            self.old_entropies[batch_inds, env_indices].reshape(-1, 1)
-        )
+        if env is not None:
+            obs_np = self._normalize_obs(observations.cpu().numpy(), env)
+            next_np = self._normalize_obs(next_obs.cpu().numpy(), env)
+            rew_np = self._normalize_reward(rewards.cpu().numpy(), env)
+            if isinstance(obs_np, dict) or isinstance(next_np, dict):
+                raise TypeError("Expected ndarray observations.")
+            observations = self.to_torch(obs_np)
+            next_obs = self.to_torch(next_np)
+            rewards = self.to_torch(rew_np)
         return SDSACReplayBufferSamples(
             observations=observations,
             actions=actions,
-            next_observations=next_observations,
+            next_observations=next_obs,
             dones=dones,
             rewards=rewards,
             old_entropies=old_entropies,
         )
 
-
-class SDSACDictReplayBuffer(DictReplayBuffer):
-    """Dict replay buffer that additionally stores per-transition entropy."""
-
-    old_entropies: np.ndarray
-
-    def __init__(
-        self,
-        buffer_size: int,
-        observation_space: spaces.Dict,
-        action_space: spaces.Space,
-        device: Union[th.device, str] = "auto",
-        n_envs: int = 1,
-        optimize_memory_usage: bool = False,
-        handle_timeout_termination: bool = True,
-    ) -> None:
-        super().__init__(
-            buffer_size,
-            observation_space,
-            action_space,
-            device=device,
-            n_envs=n_envs,
-            optimize_memory_usage=optimize_memory_usage,
-            handle_timeout_termination=handle_timeout_termination,
-        )
-        self.old_entropies = np.zeros((self.buffer_size, self.n_envs), dtype=np.float32)
-        self._pending_entropy: Optional[np.ndarray] = None
-
-    def set_entropy(self, entropy: np.ndarray) -> None:
-        """Stage entropy values to be written on the next :meth:`add` call."""
-        self._pending_entropy = np.asarray(entropy, dtype=np.float32).reshape(
-            self.n_envs
-        )
-
-    def add(  # type: ignore[override]
-        self,
-        obs: dict[str, np.ndarray],
-        next_obs: dict[str, np.ndarray],
-        action: np.ndarray,
-        reward: np.ndarray,
-        done: np.ndarray,
-        infos: list[dict[str, Any]],
-    ) -> None:
-        """Store a transition, including any staged entropy."""
-        if self._pending_entropy is not None:
-            self.old_entropies[self.pos] = self._pending_entropy
-            self._pending_entropy = None
-        else:
-            self.old_entropies[self.pos] = 0.0
-
-        super().add(obs, next_obs, action, reward, done, infos)
-
-    def _get_samples(  # type: ignore[override]
+    def _get_samples(  # ty: ignore[incompatible-method-override]
         self,
         batch_inds: np.ndarray,
-        env: Optional[VecNormalize] = None,
+        env: VecNormalize | None = None,
     ) -> SDSACReplayBufferSamples:
-        """Return a batch of dict transitions including old entropies."""
-        env_indices = np.random.randint(0, high=self.n_envs, size=(len(batch_inds),))
-
-        obs_ = self._normalize_obs(
-            {
-                key: obs[batch_inds, env_indices, :]
-                for key, obs in self.observations.items()
-            },
-            env,
+        """Returns a CPU-sampled transition batch including old entropies."""
+        env_inds = np.random.randint(0, high=self.n_envs, size=len(batch_inds))
+        if self.optimize_memory_usage:
+            raw_next = self.observations[
+                (batch_inds + 1) % self.buffer_size, env_inds, :
+            ]
+        else:
+            raw_next = self.next_observations[batch_inds, env_inds, :]
+        next_obs = self._normalize_obs(raw_next, env)
+        obs_np = self._normalize_obs(
+            self.observations[batch_inds, env_inds, :], env
         )
-        next_obs_ = self._normalize_obs(
-            {
-                key: obs[batch_inds, env_indices, :]
-                for key, obs in self.next_observations.items()
-            },
-            env,
+        if isinstance(obs_np, dict) or isinstance(next_obs, dict):
+            raise TypeError("Expected ndarray observations.")
+        dones = (
+            self.dones[batch_inds, env_inds]
+            * (1 - self.timeouts[batch_inds, env_inds])
+        ).reshape(-1, 1)
+        rewards = self._normalize_reward(
+            self.rewards[batch_inds, env_inds].reshape(-1, 1), env
         )
-
-        assert isinstance(obs_, dict)
-        assert isinstance(next_obs_, dict)
-        observations = {key: self.to_torch(obs) for key, obs in obs_.items()}
-        next_observations = {key: self.to_torch(obs) for key, obs in next_obs_.items()}
-
         return SDSACReplayBufferSamples(
-            observations=observations,
-            actions=self.to_torch(self.actions[batch_inds, env_indices]),
-            next_observations=next_observations,
-            dones=self.to_torch(
-                self.dones[batch_inds, env_indices]
-                * (1 - self.timeouts[batch_inds, env_indices])
-            ).reshape(-1, 1),
-            rewards=self.to_torch(
-                self._normalize_reward(
-                    self.rewards[batch_inds, env_indices].reshape(-1, 1), env
-                )
-            ),
+            observations=self.to_torch(obs_np),
+            actions=self.to_torch(self.actions[batch_inds, env_inds, :]),
+            next_observations=self.to_torch(next_obs),
+            dones=self.to_torch(dones),
+            rewards=self.to_torch(rewards),
             old_entropies=self.to_torch(
-                self.old_entropies[batch_inds, env_indices].reshape(-1, 1)
+                self.old_entropies[batch_inds, env_inds].reshape(-1, 1)
             ),
         )

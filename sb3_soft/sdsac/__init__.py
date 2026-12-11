@@ -1,9 +1,11 @@
-from .buffers import (
+"""Stable Discrete Soft Actor-Critic (SD-SAC) implementation."""
+
+from sb3_soft.sdsac.buffers import (
     SDSACDictReplayBuffer,
     SDSACReplayBuffer,
     SDSACReplayBufferSamples,
 )
-from .policies import (
+from sb3_soft.sdsac.policies import (
     CnnPolicy,
     DiscreteActor,
     DiscreteCritic,
@@ -11,17 +13,17 @@ from .policies import (
     MultiInputPolicy,
     SDSACPolicy,
 )
-from .sdsac import SDSAC
+from sb3_soft.sdsac.sdsac import SDSAC
 
 __all__ = [
     "SDSAC",
-    "SDSACPolicy",
-    "SDSACDictReplayBuffer",
-    "SDSACReplayBuffer",
-    "SDSACReplayBufferSamples",
+    "CnnPolicy",
     "DiscreteActor",
     "DiscreteCritic",
     "MlpPolicy",
-    "CnnPolicy",
     "MultiInputPolicy",
+    "SDSACDictReplayBuffer",
+    "SDSACPolicy",
+    "SDSACReplayBuffer",
+    "SDSACReplayBufferSamples",
 ]
