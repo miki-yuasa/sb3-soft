@@ -75,6 +75,8 @@ class TrainMetrics:
         self.q_mean_sum = th.zeros((), device=device)
         self.q_qf0_sum = th.zeros((), device=device)
         self.q_qf1_sum = th.zeros((), device=device)
+        self.policy_entropy_sum = th.zeros((), device=device)
+        self.q_disagreement_sum = th.zeros((), device=device)
         self.has_ent_coef_loss = False
 
     def to_means(self, gradient_steps: int) -> list[float]:
@@ -90,6 +92,8 @@ class TrainMetrics:
                 self.q_qf0_sum,
                 self.q_qf1_sum,
                 self.ent_coef_loss_sum,
+                self.policy_entropy_sum,
+                self.q_disagreement_sum,
             ]
         )
         return stacked.mul_(inv_steps).cpu().tolist()
@@ -203,6 +207,7 @@ def run_gradient_step(
         probs, log_probs = algo.actor.get_action_probs(replay_data.observations)
     entropy = -(probs * log_probs).sum(dim=1, keepdim=True)
     entropy = th.nan_to_num(entropy, nan=0.0, posinf=1e6, neginf=0.0)
+    metrics.policy_entropy_sum += entropy.detach().mean()
     ent_coef = _update_ent_coef(algo, entropy, metrics)
 
     # Critic update with Q-clip (Zhou et al. 2024, Algorithm 1 line 10).
@@ -238,11 +243,17 @@ def run_gradient_step(
     loss_clipped = (q_clipped - target_u).pow(2)
     critic_loss = th.max(loss_plain, loss_clipped).mean(dim=(1, 2)).sum()
 
+    q_all_detached = th.nan_to_num(
+        current_q_stacked.detach(), nan=0.0, posinf=1e6, neginf=-1e6
+    )
     q_taken = q_local.detach().mean(dim=(1, 2))
     metrics.q_mean_sum += q_taken.mean()
     metrics.q_qf0_sum += q_taken[0]
     if algo.critic.n_critics > 1:
         metrics.q_qf1_sum += q_taken[1]
+        metrics.q_disagreement_sum += (
+            (q_all_detached[0] - q_all_detached[1]).abs().mean()
+        )
     metrics.critic_loss_sum += critic_loss.detach()
 
     algo.critic.optimizer.zero_grad(set_to_none=True)
@@ -253,9 +264,7 @@ def run_gradient_step(
     algo.critic.optimizer.step()
 
     # Actor update with entropy penalty (Algorithm 1 line 12).
-    q_avg = th.nan_to_num(
-        current_q_stacked.detach().mean(dim=0), nan=0.0, posinf=1e6, neginf=-1e6
-    )
+    q_avg = q_all_detached.mean(dim=0)
     actor_loss = (probs * (ent_coef * log_probs - q_avg)).sum(dim=1).mean()
     actor_loss = th.nan_to_num(actor_loss, nan=0.0, posinf=1e6, neginf=-1e6)
     ent_penalty = (
@@ -270,7 +279,7 @@ def run_gradient_step(
     th.nn.utils.clip_grad_norm_(algo._actor_params, max_norm=10.0, foreach=True)
     algo.actor.optimizer.step()
 
-    if gradient_step % algo.target_update_interval == 0:
+    if (algo._n_updates + gradient_step) % algo.target_update_interval == 0:
         with th.no_grad():
             th._foreach_lerp_(
                 algo._target_params, algo._critic_params, algo.tau
@@ -298,7 +307,9 @@ def record_train_metrics(
     if gradient_steps > 0:
         algo.logger.record("train/q_value_mean", means[4])
         algo.logger.record("train/q_value_mean_qf0", means[5])
+        algo.logger.record("train/policy_entropy", means[8])
         if algo.critic.n_critics > 1:
             algo.logger.record("train/q_value_mean_qf1", means[6])
+            algo.logger.record("train/q_disagreement", means[9])
     if metrics.has_ent_coef_loss:
         algo.logger.record("train/ent_coef_loss", means[7])
